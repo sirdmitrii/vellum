@@ -27,8 +27,8 @@ use crate::session::{
 use crate::sidebar::{FileSidebar, SidebarEvent};
 use crate::syntax::{ALL_LANGUAGES, detect_language, display_label_for_id};
 use crate::updater::{
-    UpdateInfo, check_for_update_blocking, download_and_install_update_blocking,
-    restart_into_new_binary,
+    PreparedUpdate, UpdateInfo, apply_prepared_update, check_for_update_blocking,
+    download_and_prepare_update_blocking,
 };
 
 actions!(
@@ -105,7 +105,7 @@ enum UpdateStatus {
     Idle,
     Available(UpdateInfo),
     Downloading(String),
-    ReadyToRestart { version: String, exe_path: PathBuf },
+    ReadyToRestart(PreparedUpdate),
 }
 
 struct TabDoc {
@@ -939,19 +939,19 @@ impl VellumApp {
 
     fn start_background_update(&mut self, info: UpdateInfo, cx: &mut Context<Self>) {
         let version = info.version.clone();
-        self.update_status = UpdateStatus::Downloading(version.clone());
+        self.update_status = UpdateStatus::Downloading(version);
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { download_and_install_update_blocking(&info) })
+                .spawn(async move { download_and_prepare_update_blocking(&info) })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(exe_path) => {
-                        this.update_status = UpdateStatus::ReadyToRestart { version, exe_path };
+                    Ok(prepared) => {
+                        this.update_status = UpdateStatus::ReadyToRestart(prepared);
                     }
                     Err(err) => {
                         this.update_status = UpdateStatus::Idle;
@@ -964,10 +964,10 @@ impl VellumApp {
         .detach();
     }
 
-    fn restart_for_update(&mut self, exe_path: PathBuf, cx: &mut Context<Self>) {
+    fn restart_for_update(&mut self, prepared: PreparedUpdate, cx: &mut Context<Self>) {
         let (session, drafts) = self.collect_session_snapshot(true, cx);
         save_session_blocking(&session, &drafts);
-        match restart_into_new_binary(&exe_path) {
+        match apply_prepared_update(&prepared) {
             Ok(()) => cx.quit(),
             Err(err) => {
                 self.status_message = Some(err);
@@ -1616,8 +1616,8 @@ impl VellumApp {
                     .child(SharedString::from(format!("Обновление v{ver}...")))
                     .into_any_element(),
             ),
-            UpdateStatus::ReadyToRestart { exe_path, .. } => {
-                let path_clone = exe_path.clone();
+            UpdateStatus::ReadyToRestart(prepared) => {
+                let prepared_clone = prepared.clone();
                 Some(
                     div()
                         .id("status-update-restart")
@@ -1629,7 +1629,7 @@ impl VellumApp {
                         .cursor_pointer()
                         .child("Перезагрузить для применения обновлений")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.restart_for_update(path_clone.clone(), cx);
+                            this.restart_for_update(prepared_clone.clone(), cx);
                         }))
                         .into_any_element(),
                 )

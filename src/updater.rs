@@ -12,6 +12,13 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct UpdateInfo {
     pub version: String,
     pub download_url: String,
+    pub is_installer: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum PreparedUpdate {
+    Installer { installer_path: PathBuf, install_dir: PathBuf },
+    StandaloneExe { exe_path: PathBuf },
 }
 
 #[derive(Deserialize)]
@@ -26,13 +33,17 @@ struct GithubAsset {
     browser_download_url: String,
 }
 
-/// Removes leftover `vellum.exe.old` from a previous in-place update.
+/// Removes leftover files from previous updates.
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
         let old = old_exe_path(&exe);
         if old.exists() {
             let _ = fs::remove_file(old);
         }
+    }
+    let temp_installer = std::env::temp_dir().join("vellum-update-setup.exe");
+    if temp_installer.exists() {
+        let _ = fs::remove_file(temp_installer);
     }
 }
 
@@ -70,7 +81,6 @@ fn is_newer_version(remote: &str, current: &str) -> bool {
 }
 
 /// Checks GitHub Releases API for a newer version of Vellum.
-/// Runs off the UI thread.
 pub fn check_for_update_blocking() -> Result<Option<UpdateInfo>, String> {
     let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
     let agent = ureq::AgentBuilder::new()
@@ -93,18 +103,21 @@ pub fn check_for_update_blocking() -> Result<Option<UpdateInfo>, String> {
         return Ok(None);
     }
 
-    let asset = release
+    // Prefer the Windows installer asset (`Vellum-Setup-x64.exe`), fall back to standalone `.exe`.
+    let installer_asset = release.assets.iter().find(|a| {
+        let lower = a.name.to_ascii_lowercase();
+        lower.ends_with(".exe") && lower.contains("setup")
+    });
+
+    let (asset, is_installer) = if let Some(a) = installer_asset {
+        (a, true)
+    } else if let Some(a) = release
         .assets
         .iter()
-        .find(|a| a.name.eq_ignore_ascii_case("vellum.exe"))
-        .or_else(|| {
-            release
-                .assets
-                .iter()
-                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-        });
-
-    let Some(asset) = asset else {
+        .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+    {
+        (a, false)
+    } else {
         return Ok(None);
     };
 
@@ -117,30 +130,24 @@ pub fn check_for_update_blocking() -> Result<Option<UpdateInfo>, String> {
     Ok(Some(UpdateInfo {
         version,
         download_url: asset.browser_download_url.clone(),
+        is_installer,
     }))
 }
 
-/// Downloads the new binary in the background and swaps it in-place on Windows.
-/// Windows allows renaming a running `.exe`, so the swap is atomic and safe.
-pub fn download_and_install_update_blocking(info: &UpdateInfo) -> Result<PathBuf, String> {
-    let current_exe =
-        std::env::current_exe().map_err(|e| format!("Не удалось определить путь exe: {e}"))?;
-    let new_path = new_exe_path(&current_exe);
-    let old_path = old_exe_path(&current_exe);
-
+fn download_pe_file(url: &str, dest: &Path) -> Result<(), String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(120))
+        .timeout_read(Duration::from_secs(180))
         .build();
 
     let resp = agent
-        .get(&info.download_url)
+        .get(url)
         .set("User-Agent", &format!("vellum/{CURRENT_VERSION}"))
         .call()
         .map_err(|e| format!("Не удалось скачать обновление: {e}"))?;
 
     let mut reader = resp.into_reader();
-    let mut file = fs::File::create(&new_path)
+    let mut file = fs::File::create(dest)
         .map_err(|e| format!("Не удалось создать временный файл обновления: {e}"))?;
 
     let mut buf = [0u8; 64 * 1024];
@@ -167,32 +174,80 @@ pub fn download_and_install_update_blocking(info: &UpdateInfo) -> Result<PathBuf
     file.sync_all().ok();
     drop(file);
 
-    // Basic sanity check: valid Windows PE header ("MZ") and reasonable size.
     if total < 1024 * 1024 || header != *b"MZ" {
-        let _ = fs::remove_file(&new_path);
+        let _ = fs::remove_file(dest);
         return Err("Скачанный файл повреждён или не является исполняемым".to_string());
     }
 
-    if old_path.exists() {
-        let _ = fs::remove_file(&old_path);
-    }
-
-    fs::rename(&current_exe, &old_path)
-        .map_err(|e| format!("Не удалось заменить текущий файл: {e}"))?;
-
-    if let Err(err) = fs::rename(&new_path, &current_exe) {
-        // Roll back if final rename failed.
-        let _ = fs::rename(&old_path, &current_exe);
-        let _ = fs::remove_file(&new_path);
-        return Err(format!("Не удалось применить обновление: {err}"));
-    }
-
-    Ok(current_exe)
+    Ok(())
 }
 
-pub fn restart_into_new_binary(exe_path: &Path) -> Result<(), String> {
-    std::process::Command::new(exe_path)
-        .spawn()
-        .map_err(|e| format!("Не удалось перезапустить Vellum: {e}"))?;
-    Ok(())
+/// Downloads the update in the background and prepares it for instant restart.
+pub fn download_and_prepare_update_blocking(info: &UpdateInfo) -> Result<PreparedUpdate, String> {
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("Не удалось определить путь exe: {e}"))?;
+
+    if info.is_installer {
+        let installer_path = std::env::temp_dir().join("vellum-update-setup.exe");
+        download_pe_file(&info.download_url, &installer_path)?;
+        let install_dir = current_exe
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        Ok(PreparedUpdate::Installer {
+            installer_path,
+            install_dir,
+        })
+    } else {
+        let new_path = new_exe_path(&current_exe);
+        let old_path = old_exe_path(&current_exe);
+        download_pe_file(&info.download_url, &new_path)?;
+
+        if old_path.exists() {
+            let _ = fs::remove_file(&old_path);
+        }
+
+        fs::rename(&current_exe, &old_path)
+            .map_err(|e| format!("Не удалось заменить текущий файл: {e}"))?;
+
+        if let Err(err) = fs::rename(&new_path, &current_exe) {
+            let _ = fs::rename(&old_path, &current_exe);
+            let _ = fs::remove_file(&new_path);
+            return Err(format!("Не удалось применить обновление: {err}"));
+        }
+
+        Ok(PreparedUpdate::StandaloneExe {
+            exe_path: current_exe,
+        })
+    }
+}
+
+/// Launches the prepared update (silent installer or swapped exe) right before exit.
+pub fn apply_prepared_update(prepared: &PreparedUpdate) -> Result<(), String> {
+    match prepared {
+        PreparedUpdate::Installer {
+            installer_path,
+            install_dir,
+        } => {
+            let dir_arg = format!("/DIR={}", install_dir.display());
+            std::process::Command::new(installer_path)
+                .args([
+                    "/VERYSILENT",
+                    "/SUPPRESSMSGBOXES",
+                    "/NORESTART",
+                    "/CLOSEAPPLICATIONS",
+                    "/SP-",
+                    &dir_arg,
+                ])
+                .spawn()
+                .map_err(|e| format!("Не удалось запустить установщик обновления: {e}"))?;
+            Ok(())
+        }
+        PreparedUpdate::StandaloneExe { exe_path } => {
+            std::process::Command::new(exe_path)
+                .spawn()
+                .map_err(|e| format!("Не удалось перезапустить Vellum: {e}"))?;
+            Ok(())
+        }
+    }
 }

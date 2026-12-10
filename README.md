@@ -24,7 +24,10 @@
 - `Ctrl+=` / `Ctrl+-` / `Ctrl+0` — масштаб текста
 - `Esc` — закрыть меню или панель поиска
 
-## Сборка и запуск
+## Установка
+Скачайте `Vellum-Setup-x64.exe` со страницы [Releases](https://github.com/sirdmitrii/vellum/releases) и запустите установщик. Права администратора не требуются.
+
+## Сборка из исходников
 ```powershell
 cargo build --release
 .\target\release\vellum.exe

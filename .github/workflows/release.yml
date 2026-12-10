@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 jobs:
-  build-windows:
+  build-windows-installer:
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -25,8 +25,15 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
+      - name: Build Windows Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart("v")
+          if (-not $ver -or $ver -eq "main") { $ver = "0.2.1" }
+          iscc "/DMyAppVersion=$ver" installer/vellum.iss
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: target/release/vellum.exe
+          files: target/installer/Vellum-Setup-x64.exe
           generate_release_notes: true
