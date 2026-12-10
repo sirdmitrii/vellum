@@ -1128,6 +1128,13 @@ impl VellumApp {
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.select_tab_in_active_pane(idx, window, cx);
                                     }))
+                                    .on_mouse_down(
+                                        MouseButton::Middle,
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.close_tab(idx, window, cx);
+                                        }),
+                                    )
                                     .when(dirty, |el| {
                                         el.child(
                                             div()
