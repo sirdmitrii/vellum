@@ -37,6 +37,12 @@ pub enum PaletteCommand {
     ToggleTheme,
     ToggleGlobalSearch,
     SetDefaultApp,
+    UiZoomIn,
+    UiZoomOut,
+    UiZoomReset,
+    TextZoomIn,
+    TextZoomOut,
+    TextZoomReset,
 }
 
 #[derive(Debug, Clone)]
@@ -216,12 +222,47 @@ pub const COMMANDS: &[PaletteEntry] = &[
         shortcut: "",
         keywords: "default app windows ассоциации",
     },
+    PaletteEntry {
+        command: PaletteCommand::UiZoomIn,
+        title: "Увеличить масштаб интерфейса",
+        shortcut: "Ctrl+Alt+=",
+        keywords: "ui scale zoom интерфейс масштаб увеличить",
+    },
+    PaletteEntry {
+        command: PaletteCommand::UiZoomOut,
+        title: "Уменьшить масштаб интерфейса",
+        shortcut: "Ctrl+Alt+-",
+        keywords: "ui scale zoom интерфейс масштаб уменьшить",
+    },
+    PaletteEntry {
+        command: PaletteCommand::UiZoomReset,
+        title: "Сбросить масштаб интерфейса (100%)",
+        shortcut: "Ctrl+Alt+0",
+        keywords: "ui scale reset интерфейс масштаб сброс",
+    },
+    PaletteEntry {
+        command: PaletteCommand::TextZoomIn,
+        title: "Увеличить масштаб текста",
+        shortcut: "Ctrl+=",
+        keywords: "text font zoom текст шрифт масштаб увеличить",
+    },
+    PaletteEntry {
+        command: PaletteCommand::TextZoomOut,
+        title: "Уменьшить масштаб текста",
+        shortcut: "Ctrl+-",
+        keywords: "text font zoom текст шрифт масштаб уменьшить",
+    },
+    PaletteEntry {
+        command: PaletteCommand::TextZoomReset,
+        title: "Сбросить масштаб текста (100%)",
+        shortcut: "Ctrl+0",
+        keywords: "text font reset текст шрифт масштаб сброс",
+    },
 ];
 
 pub enum CommandPaletteEvent {
     RunCommand(PaletteCommand),
     GoToLine(u32),
-    Close,
 }
 
 pub struct CommandPalette {
