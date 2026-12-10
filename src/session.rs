@@ -32,6 +32,8 @@ pub struct SessionState {
     pub font_size: f32,
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
+    #[serde(default)]
+    pub show_whitespaces: bool,
 }
 
 fn default_ui_scale() -> f32 {
@@ -52,6 +54,7 @@ impl Default for SessionState {
             dark_mode: true,
             font_size: 14.0,
             ui_scale: 1.0,
+            show_whitespaces: false,
         }
     }
 }

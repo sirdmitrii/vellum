@@ -52,6 +52,7 @@ actions!(
         ToggleSidebar,
         ToggleSplit,
         ToggleWordWrap,
+        ToggleShowWhitespaces,
         ToggleTheme,
         ZoomIn,
         ZoomOut,
@@ -87,6 +88,8 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-\\", ToggleSplit, None),
         KeyBinding::new("alt-z", ToggleWordWrap, None),
+        KeyBinding::new("alt-w", ToggleShowWhitespaces, None),
+        KeyBinding::new("ctrl-shift-8", ToggleShowWhitespaces, None),
         KeyBinding::new("ctrl-=", ZoomIn, None),
         KeyBinding::new("ctrl-+", ZoomIn, None),
         KeyBinding::new("ctrl--", ZoomOut, None),
@@ -199,6 +202,7 @@ pub struct VellumApp {
     always_on_top: bool,
     status_popup: StatusPopup,
     soft_wrap: bool,
+    show_whitespaces: bool,
     dark_mode: bool,
     font_size: f32,
     ui_scale: f32,
@@ -321,6 +325,7 @@ impl VellumApp {
             always_on_top: false,
             status_popup: StatusPopup::None,
             soft_wrap: session.soft_wrap,
+            show_whitespaces: session.show_whitespaces,
             dark_mode: session.dark_mode,
             font_size: session.font_size.clamp(10.0, 32.0),
             ui_scale: initial_ui_scale,
@@ -427,11 +432,13 @@ impl VellumApp {
             language.clone()
         };
 
+        let show_whitespaces = self.show_whitespaces;
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .default_value(initial_text)
                 .language(lang_for_editor)
                 .soft_wrap(soft_wrap)
+                .show_whitespaces(show_whitespaces)
                 .folding(!is_large)
                 .line_number(true)
                 .searchable(true)
@@ -1107,6 +1114,7 @@ impl VellumApp {
             PaletteCommand::ToggleSplit => self.toggle_split(window, cx),
             PaletteCommand::ToggleSidebar => self.toggle_sidebar(cx),
             PaletteCommand::ToggleWordWrap => self.toggle_word_wrap(window, cx),
+            PaletteCommand::ToggleShowWhitespaces => self.toggle_show_whitespaces(window, cx),
             PaletteCommand::ToggleTheme => self.toggle_theme(window, cx),
             PaletteCommand::ToggleGlobalSearch => self.toggle_global_search(window, cx),
             PaletteCommand::SetDefaultApp => self.trigger_default_app_registration(cx),
@@ -1435,6 +1443,17 @@ impl VellumApp {
         cx.notify();
     }
 
+    fn toggle_show_whitespaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_whitespaces = !self.show_whitespaces;
+        let show = self.show_whitespaces;
+        for tab in &self.tabs {
+            tab.editor
+                .update(cx, |ed, cx| ed.set_show_whitespaces(show, window, cx));
+        }
+        self.schedule_autosave(cx);
+        cx.notify();
+    }
+
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dark_mode = !self.dark_mode;
         let mode = if self.dark_mode {
@@ -1675,6 +1694,7 @@ impl VellumApp {
             dark_mode: self.dark_mode,
             font_size: self.font_size,
             ui_scale: self.ui_scale,
+            show_whitespaces: self.show_whitespaces,
         };
 
         (session, drafts)
@@ -2767,6 +2787,21 @@ impl VellumApp {
                     )
                     .child(
                         div()
+                            .id("status-whitespaces")
+                            .cursor_pointer()
+                            .text_color(if self.show_whitespaces { accent } else { muted })
+                            .hover(move |s| s.text_color(fg))
+                            .child(if self.show_whitespaces {
+                                "¶ Скрытые: вкл"
+                            } else {
+                                "¶"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_show_whitespaces(window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
                             .id("status-eol")
                             .cursor_pointer()
                             .hover(move |s| s.text_color(fg))
@@ -2890,6 +2925,9 @@ impl Render for VellumApp {
             }))
             .on_action(cx.listener(|this, _: &ToggleWordWrap, window, cx| {
                 this.toggle_word_wrap(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleShowWhitespaces, window, cx| {
+                this.toggle_show_whitespaces(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleTheme, window, cx| {
                 this.toggle_theme(window, cx);

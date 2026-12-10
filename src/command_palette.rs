@@ -34,6 +34,7 @@ pub enum PaletteCommand {
     ToggleSplit,
     ToggleSidebar,
     ToggleWordWrap,
+    ToggleShowWhitespaces,
     ToggleTheme,
     ToggleGlobalSearch,
     SetDefaultApp,
@@ -209,6 +210,12 @@ pub const COMMANDS: &[PaletteEntry] = &[
         title: "Переключить перенос строк",
         shortcut: "Alt+Z",
         keywords: "wrap word перенос",
+    },
+    PaletteEntry {
+        command: PaletteCommand::ToggleShowWhitespaces,
+        title: "Показать / скрыть невидимые символы (¶)",
+        shortcut: "Alt+W",
+        keywords: "whitespace invisible hidden symbols пробелы табы скрытые символы",
     },
     PaletteEntry {
         command: PaletteCommand::ToggleTheme,
