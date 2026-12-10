@@ -9,9 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/sirdmitrii/vellum/releases/latest">
-    <img src="https://img.shields.io/github/v/release/sirdmitrii/vellum?style=flat-square&color=38BDF8" alt="Latest Release" />
-  </a>
+  <img src="https://img.shields.io/github/v/release/sirdmitrii/vellum?style=flat-square&color=38BDF8" alt="Latest Release" />
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0F172A?style=flat-square" alt="Platform Windows" />
   <img src="https://img.shields.io/badge/built%20with-Rust-1E293B?style=flat-square" alt="Built with Rust" />
 </p>
