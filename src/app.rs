@@ -119,6 +119,7 @@ struct TabDoc {
     line_ending: LineEnding,
     language: String,
     is_large: bool,
+    soft_wrap: bool,
     last_cursor: (u32, u32),
     editor: Entity<EditorState>,
     _subscriptions: Vec<Subscription>,
@@ -305,7 +306,7 @@ impl VellumApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> TabDoc {
-        let soft_wrap = self.soft_wrap;
+        let soft_wrap = if is_large { false } else { self.soft_wrap };
         let lang_for_editor = if is_large {
             "text".to_string()
         } else {
@@ -317,6 +318,7 @@ impl VellumApp {
                 .default_value(initial_text)
                 .language(lang_for_editor)
                 .soft_wrap(soft_wrap)
+                .folding(!is_large)
                 .line_number(true)
                 .searchable(true)
         });
@@ -358,6 +360,7 @@ impl VellumApp {
             line_ending,
             language,
             is_large,
+            soft_wrap,
             last_cursor: (0, 0),
             editor,
             _subscriptions: vec![change_sub, observe_sub],
@@ -590,6 +593,7 @@ impl VellumApp {
                                 // Fast large-file mode: disable soft wrap & folding BEFORE set_value
                                 // so DisplayMap does not measure every line on the UI thread.
                                 if loaded.is_large {
+                                    tab.soft_wrap = false;
                                     ed.set_soft_wrap(false, window, cx);
                                     ed.set_folding(false, window, cx);
                                 }
@@ -812,12 +816,17 @@ impl VellumApp {
     }
 
     fn toggle_word_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.soft_wrap = !self.soft_wrap;
-        let wrap = self.soft_wrap;
-        for tab in &self.tabs {
-            tab.editor
-                .update(cx, |ed, cx| ed.set_soft_wrap(wrap, window, cx));
+        let idx = self.current_tab_index();
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return;
+        };
+        let next_wrap = !tab.soft_wrap;
+        tab.soft_wrap = next_wrap;
+        if !tab.is_large {
+            self.soft_wrap = next_wrap;
         }
+        tab.editor
+            .update(cx, |ed, cx| ed.set_soft_wrap(next_wrap, window, cx));
         self.schedule_autosave(cx);
         cx.notify();
     }
@@ -1072,7 +1081,10 @@ impl VellumApp {
 
         let sidebar_open = self.sidebar_open;
         let split_enabled = self.split_enabled;
-        let soft_wrap = self.soft_wrap;
+        let soft_wrap = self
+            .current_tab()
+            .map(|t| t.soft_wrap)
+            .unwrap_or(self.soft_wrap);
         let global_search_open = self.global_search_open;
 
         h_flex()

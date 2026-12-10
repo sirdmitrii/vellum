@@ -6687,7 +6687,7 @@ dependencies = [
 
 [[package]]
 name = "vellum"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "directories",
  "encoding_rs",
