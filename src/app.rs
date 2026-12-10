@@ -30,6 +30,7 @@ use crate::updater::{
     PreparedUpdate, UpdateInfo, apply_prepared_update, check_for_update_blocking,
     download_and_prepare_update_blocking,
 };
+use crate::win_integration::register_and_open_default_apps;
 
 actions!(
     vellum,
@@ -1277,6 +1278,27 @@ impl VellumApp {
                                         this.toggle_word_wrap(window, cx);
                                     })),
                             ),
+                    )
+                    .child(
+                        Button::new("btn-default-app")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::AppWindow))
+                            .tooltip("Сделать Vellum блокнотом по умолчанию в Windows")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                match register_and_open_default_apps() {
+                                    Ok(()) => {
+                                        this.status_message = Some(
+                                            "Vellum зарегистрирован · выберите расширения в Параметрах Windows"
+                                                .to_string(),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        this.status_message = Some(err);
+                                    }
+                                }
+                                cx.notify();
+                            })),
                     )
                     .child(
                         Button::new("btn-theme")

@@ -7,6 +7,7 @@ mod session;
 mod sidebar;
 mod syntax;
 mod updater;
+mod win_integration;
 
 use std::path::PathBuf;
 

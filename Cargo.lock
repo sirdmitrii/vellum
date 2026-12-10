@@ -6687,7 +6687,7 @@ dependencies = [
 
 [[package]]
 name = "vellum"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "directories",
  "encoding_rs",
@@ -6700,6 +6700,7 @@ dependencies = [
  "serde_json",
  "ureq",
  "uuid",
+ "winreg",
  "winresource",
 ]
 
