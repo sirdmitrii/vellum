@@ -1,0 +1,46 @@
+[package]
+name = "vellum"
+version = "0.2.0"
+edition = "2024"
+description = "Fast, minimal GPU-accelerated notepad built with Rust and GPUI"
+
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", default-features = false, features = ["font-kit", "runtime_shaders"] }
+gpui-component = { version = "0.13.0", features = [
+    "tree-sitter",
+    "tree-sitter-rust",
+    "tree-sitter-toml",
+    "tree-sitter-markdown",
+    "tree-sitter-markdown-inline",
+    "tree-sitter-python",
+    "tree-sitter-javascript",
+    "tree-sitter-typescript",
+    "tree-sitter-tsx",
+    "tree-sitter-html",
+    "tree-sitter-css",
+    "tree-sitter-yaml",
+    "tree-sitter-bash",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-go",
+    "tree-sitter-sql",
+] }
+gpui-kit-assets = "0.13.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+encoding_rs = "0.8"
+rfd = "0.15"
+directories = "6"
+uuid = { version = "1", features = ["v4"] }
+ureq = { version = "2", features = ["json"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
