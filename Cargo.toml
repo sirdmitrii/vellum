@@ -1,6 +1,6 @@
 [package]
 name = "vellum"
-version = "0.2.6"
+version = "0.3.0"
 edition = "2024"
 description = "Fast, minimal GPU-accelerated notepad built with Rust and GPUI"
 
@@ -34,9 +34,13 @@ rfd = "0.15"
 directories = "6"
 uuid = { version = "1", features = ["v4"] }
 ureq = { version = "2", features = ["json"] }
+similar = "2.7"
+base64 = "0.22"
+raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

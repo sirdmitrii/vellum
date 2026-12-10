@@ -1,11 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod command_palette;
+mod diff_view;
 mod global_search;
 mod io;
+mod line_filter;
 mod session;
 mod sidebar;
 mod syntax;
+mod text_tools;
 mod updater;
 mod win_integration;
 

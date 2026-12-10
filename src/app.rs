@@ -1,5 +1,6 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use gpui::{
     App, AppContext as _, Context, Entity, ExternalPaths, FocusHandle, InteractiveElement,
@@ -9,6 +10,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Editor, EditorState, InputEvent, Position, Search};
+use gpui_component::text::TextView;
 use gpui_component::{
     ActiveTheme as _, Icon, Sizable as _, Theme, ThemeMode, h_flex, h_resizable, resizable_panel,
     v_flex,
@@ -16,21 +18,25 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 use uuid::Uuid;
 
+use crate::command_palette::{CommandPalette, CommandPaletteEvent, PaletteCommand};
+use crate::diff_view::{DiffView, DiffViewEvent};
 use crate::global_search::{GlobalSearchEvent, GlobalSearchPanel, SearchableTab};
 use crate::io::{
     FileEncoding, LARGE_FILE_HIGHLIGHT_LIMIT, LineEnding, LoadedFile, read_file_blocking,
     read_file_with_encoding_blocking, write_file_blocking,
 };
+use crate::line_filter::{LineFilterEvent, LineFilterPanel};
 use crate::session::{
     SavedTab, SessionState, load_draft, load_session, remove_draft, save_session_blocking,
 };
 use crate::sidebar::{FileSidebar, SidebarEvent};
 use crate::syntax::{ALL_LANGUAGES, detect_language, display_label_for_id};
+use crate::text_tools;
 use crate::updater::{
     PreparedUpdate, UpdateInfo, apply_prepared_update, check_for_update_blocking,
     download_and_prepare_update_blocking,
 };
-use crate::win_integration::register_and_open_default_apps;
+use crate::win_integration::{register_and_open_default_apps, set_window_always_on_top};
 
 actions!(
     vellum,
@@ -52,6 +58,15 @@ actions!(
         ZoomReset,
         TriggerSearch,
         ToggleGlobalSearch,
+        ToggleCommandPalette,
+        OpenGoToLine,
+        ToggleLineFilter,
+        ToggleMarkdownPreview,
+        ToggleDiffView,
+        ToggleAlwaysOnTop,
+        ToggleBookmark,
+        NextBookmark,
+        PrevBookmark,
         DismissPopups,
     ]
 );
@@ -74,6 +89,16 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl--", ZoomOut, None),
         KeyBinding::new("ctrl-0", ZoomReset, None),
         KeyBinding::new("ctrl-shift-f", ToggleGlobalSearch, None),
+        KeyBinding::new("ctrl-shift-p", ToggleCommandPalette, None),
+        KeyBinding::new("ctrl-k", ToggleCommandPalette, None),
+        KeyBinding::new("ctrl-g", OpenGoToLine, None),
+        KeyBinding::new("ctrl-shift-l", ToggleLineFilter, None),
+        KeyBinding::new("ctrl-shift-v", ToggleMarkdownPreview, None),
+        KeyBinding::new("ctrl-shift-d", ToggleDiffView, None),
+        KeyBinding::new("ctrl-shift-t", ToggleAlwaysOnTop, None),
+        KeyBinding::new("ctrl-f2", ToggleBookmark, None),
+        KeyBinding::new("f2", NextBookmark, None),
+        KeyBinding::new("shift-f2", PrevBookmark, None),
         KeyBinding::new("escape", DismissPopups, None),
     ]);
 }
@@ -120,9 +145,29 @@ struct TabDoc {
     language: String,
     is_large: bool,
     soft_wrap: bool,
+    live_tail: bool,
+    last_disk_len: u64,
+    last_disk_mtime: Option<SystemTime>,
+    live_tail_task: Option<Task<()>>,
+    bookmarks: BTreeSet<u32>,
     last_cursor: (u32, u32),
     editor: Entity<EditorState>,
     _subscriptions: Vec<Subscription>,
+}
+
+impl TabDoc {
+    fn is_markdown(&self) -> bool {
+        if self.language == "markdown" {
+            return true;
+        }
+        self.path
+            .as_ref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+            })
+    }
 }
 
 pub struct VellumApp {
@@ -136,6 +181,14 @@ pub struct VellumApp {
     sidebar: Entity<FileSidebar>,
     global_search_open: bool,
     global_search: Entity<GlobalSearchPanel>,
+    line_filter_open: bool,
+    line_filter: Entity<LineFilterPanel>,
+    palette_open: bool,
+    palette: Entity<CommandPalette>,
+    diff_view: Option<Entity<DiffView>>,
+    _diff_sub: Option<Subscription>,
+    markdown_preview: bool,
+    always_on_top: bool,
     status_popup: StatusPopup,
     soft_wrap: bool,
     dark_mode: bool,
@@ -145,6 +198,8 @@ pub struct VellumApp {
     autosave_task: Option<Task<()>>,
     _sidebar_sub: Subscription,
     _search_sub: Subscription,
+    _filter_sub: Subscription,
+    _palette_sub: Subscription,
 }
 
 impl VellumApp {
@@ -197,6 +252,47 @@ impl VellumApp {
                 }
             });
 
+        let line_filter = cx.new(|cx| LineFilterPanel::new(window, cx));
+        let _filter_sub =
+            cx.subscribe_in(&line_filter, window, |this, _, event, window, cx| {
+                match event {
+                    LineFilterEvent::JumpToLine(line) => {
+                        this.jump_current_to_line(*line, window, cx);
+                    }
+                    LineFilterEvent::RequestContent => {
+                        this.feed_line_filter(cx);
+                    }
+                    LineFilterEvent::ExtractToNewTab(text) => {
+                        this.open_text_in_new_tab("Фильтр.log", text.clone(), window, cx);
+                    }
+                    LineFilterEvent::Close => {
+                        this.line_filter_open = false;
+                        this.focus_current_editor(window, cx);
+                        cx.notify();
+                    }
+                }
+            });
+
+        let palette = cx.new(|cx| CommandPalette::new(window, cx));
+        let _palette_sub =
+            cx.subscribe_in(&palette, window, |this, _, event, window, cx| match event {
+                CommandPaletteEvent::RunCommand(cmd) => {
+                    this.palette_open = false;
+                    this.run_palette_command(*cmd, window, cx);
+                    cx.notify();
+                }
+                CommandPaletteEvent::GoToLine(line) => {
+                    this.palette_open = false;
+                    this.jump_current_to_line(*line, window, cx);
+                    cx.notify();
+                }
+                CommandPaletteEvent::Close => {
+                    this.palette_open = false;
+                    this.focus_current_editor(window, cx);
+                    cx.notify();
+                }
+            });
+
         let mut app = Self {
             focus_handle: cx.focus_handle(),
             tabs: Vec::new(),
@@ -208,6 +304,14 @@ impl VellumApp {
             sidebar,
             global_search_open: false,
             global_search,
+            line_filter_open: false,
+            line_filter,
+            palette_open: false,
+            palette,
+            diff_view: None,
+            _diff_sub: None,
+            markdown_preview: false,
+            always_on_top: false,
             status_popup: StatusPopup::None,
             soft_wrap: session.soft_wrap,
             dark_mode: session.dark_mode,
@@ -217,6 +321,8 @@ impl VellumApp {
             autosave_task: None,
             _sidebar_sub,
             _search_sub,
+            _filter_sub,
+            _palette_sub,
         };
 
         // Restore previous session tabs.
@@ -361,6 +467,11 @@ impl VellumApp {
             language,
             is_large,
             soft_wrap,
+            live_tail: false,
+            last_disk_len: 0,
+            last_disk_mtime: None,
+            live_tail_task: None,
+            bookmarks: BTreeSet::new(),
             last_cursor: (0, 0),
             editor,
             _subscriptions: vec![change_sub, observe_sub],
@@ -418,6 +529,33 @@ impl VellumApp {
         self.schedule_autosave(cx);
     }
 
+    fn open_text_in_new_tab(
+        &mut self,
+        title: &str,
+        content: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_large = content.len() as u64 > crate::io::LARGE_FILE_FAST_MODE_LIMIT;
+        let doc = self.build_tab_doc(
+            Uuid::new_v4().to_string(),
+            title.to_string(),
+            None,
+            true,
+            FileEncoding::Utf8,
+            LineEnding::Lf,
+            "text".to_string(),
+            is_large,
+            content,
+            window,
+            cx,
+        );
+        self.tabs.push(doc);
+        let new_idx = self.tabs.len() - 1;
+        self.select_tab_in_active_pane(new_idx, window, cx);
+        self.schedule_autosave(cx);
+    }
+
     fn select_tab_in_active_pane(
         &mut self,
         index: usize,
@@ -433,8 +571,22 @@ impl VellumApp {
             ActivePane::Secondary => self.secondary_tab = Some(index),
         }
         self.sync_sidebar_active(cx);
+        if self.line_filter_open {
+            self.feed_line_filter(cx);
+        }
         self.focus_current_editor(window, cx);
         self.schedule_autosave(cx);
+        cx.notify();
+    }
+
+    fn jump_current_to_line(&mut self, line: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let idx = self.current_tab_index();
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.last_cursor = (line, 0);
+            tab.editor.update(cx, |ed, cx| {
+                ed.set_cursor_position(Position::new(line, 0), window, cx);
+            });
+        }
         cx.notify();
     }
 
@@ -474,6 +626,7 @@ impl VellumApp {
             self.active_tab = 0;
             self.secondary_tab = None;
             self.split_enabled = false;
+            self.diff_view = None;
             self.active_pane = ActivePane::Primary;
             self.create_empty_tab(window, cx);
             return;
@@ -562,15 +715,19 @@ impl VellumApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let path_meta = path.clone();
         let task = cx.background_executor().spawn(async move {
-            match forced_encoding {
+            let meta = std::fs::metadata(&path_meta).ok();
+            let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+            let res = match forced_encoding {
                 Some(enc) => read_file_with_encoding_blocking(&path, enc),
                 None => read_file_blocking(&path),
-            }
+            };
+            (res, mtime)
         });
 
         cx.spawn_in(window, async move |this, cx| {
-            let result: Result<LoadedFile, String> = task.await;
+            let (result, mtime): (Result<LoadedFile, String>, Option<SystemTime>) = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(loaded) => {
@@ -579,6 +736,8 @@ impl VellumApp {
                             tab.encoding = loaded.encoding;
                             tab.line_ending = loaded.line_ending;
                             tab.is_large = loaded.is_large;
+                            tab.last_disk_len = loaded.byte_len;
+                            tab.last_disk_mtime = mtime;
                             if forced_encoding.is_none() {
                                 let (lang_id, _) = detect_language(&loaded.path);
                                 tab.language = lang_id.to_string();
@@ -590,8 +749,6 @@ impl VellumApp {
                             };
 
                             tab.editor.update(cx, |ed, cx| {
-                                // Fast large-file mode: disable soft wrap & folding BEFORE set_value
-                                // so DisplayMap does not measure every line on the UI thread.
                                 if loaded.is_large {
                                     tab.soft_wrap = false;
                                     ed.set_soft_wrap(false, window, cx);
@@ -614,6 +771,9 @@ impl VellumApp {
                         } else {
                             None
                         };
+                        if this.line_filter_open {
+                            this.feed_line_filter(cx);
+                        }
                         this.sync_sidebar_active(cx);
                         this.schedule_autosave(cx);
                     }
@@ -627,11 +787,438 @@ impl VellumApp {
         .detach();
     }
 
+    // --- Live Tail (Auto-reload toggle) ---
+
+    fn toggle_live_tail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let idx = self.current_tab_index();
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return;
+        };
+        let Some(path) = tab.path.clone() else {
+            self.status_message = Some("Автообновление доступно только для файлов с диска".to_string());
+            cx.notify();
+            return;
+        };
+
+        tab.live_tail = !tab.live_tail;
+        if !tab.live_tail {
+            tab.live_tail_task = None;
+            self.status_message = Some("Автообновление выключено".to_string());
+            cx.notify();
+            return;
+        }
+
+        let tab_id = tab.id.clone();
+        let encoding = tab.encoding;
+        self.status_message = Some("Автообновление включено (Live Tail)".to_string());
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(700))
+                    .await;
+
+                let p = path.clone();
+                let meta_check = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let meta = std::fs::metadata(&p).ok()?;
+                        Some((meta.len(), meta.modified().ok()))
+                    })
+                    .await;
+
+                let Some((disk_len, disk_mtime)) = meta_check else {
+                    continue;
+                };
+
+                let should_reload = this
+                    .update(cx, |this, _| {
+                        let Some(tab) = this.tabs.iter().find(|t| t.id == tab_id) else {
+                            return false;
+                        };
+                        tab.live_tail
+                            && (tab.last_disk_len != disk_len || tab.last_disk_mtime != disk_mtime)
+                    })
+                    .unwrap_or(false);
+
+                if !should_reload {
+                    continue;
+                }
+
+                let p_read = path.clone();
+                let loaded_res = cx
+                    .background_executor()
+                    .spawn(async move { read_file_with_encoding_blocking(&p_read, encoding) })
+                    .await;
+
+                if let Ok(loaded) = loaded_res {
+                    let line_count = loaded.content.lines().count().saturating_sub(1) as u32;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            if !tab.live_tail {
+                                return;
+                            }
+                            tab.last_disk_len = loaded.byte_len;
+                            tab.last_disk_mtime = disk_mtime;
+                            tab.editor.update(cx, |ed, cx| {
+                                if loaded.is_large {
+                                    tab.soft_wrap = false;
+                                    ed.set_soft_wrap(false, window, cx);
+                                    ed.set_folding(false, window, cx);
+                                }
+                                ed.set_value(loaded.content, window, cx);
+                                ed.set_cursor_position(Position::new(line_count, 0), window, cx);
+                            });
+                            tab.dirty = false;
+                            tab.draft_dirty = false;
+                            tab.last_cursor = (line_count, 0);
+                        }
+                        if this.line_filter_open {
+                            this.feed_line_filter(cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        });
+
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.live_tail_task = Some(task);
+        }
+        cx.notify();
+    }
+
+    // --- Bookmarks ---
+
+    fn toggle_bookmark(&mut self, cx: &mut Context<Self>) {
+        let idx = self.current_tab_index();
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return;
+        };
+        let line = tab.last_cursor.0;
+        if tab.bookmarks.contains(&line) {
+            tab.bookmarks.remove(&line);
+            self.status_message = Some(format!("Закладка снята со строки {}", line + 1));
+        } else {
+            tab.bookmarks.insert(line);
+            self.status_message = Some(format!("Закладка на строке {}", line + 1));
+        }
+        cx.notify();
+    }
+
+    fn jump_bookmark(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let idx = self.current_tab_index();
+        let Some(tab) = self.tabs.get(idx) else {
+            return;
+        };
+        if tab.bookmarks.is_empty() {
+            self.status_message = Some("В файле нет закладок (Ctrl+F2 — поставить)".to_string());
+            cx.notify();
+            return;
+        }
+        let cur = tab.last_cursor.0;
+        let target = if forward {
+            tab.bookmarks
+                .range((cur.saturating_add(1))..)
+                .next()
+                .or_else(|| tab.bookmarks.iter().next())
+                .copied()
+        } else {
+            tab.bookmarks
+                .range(..cur)
+                .next_back()
+                .or_else(|| tab.bookmarks.iter().next_back())
+                .copied()
+        };
+        if let Some(line) = target {
+            self.jump_current_to_line(line, window, cx);
+        }
+    }
+
+    // --- Text transforms (Command Palette) ---
+
+    fn apply_text_transform(
+        &mut self,
+        label: &str,
+        result: Result<String, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(transformed) => {
+                let idx = self.current_tab_index();
+                if let Some(tab) = self.tabs.get_mut(idx) {
+                    tab.editor.update(cx, |ed, cx| {
+                        ed.set_value(transformed, window, cx);
+                    });
+                    tab.dirty = true;
+                    tab.draft_dirty = true;
+                }
+                self.status_message = Some(label.to_string());
+                self.schedule_autosave(cx);
+            }
+            Err(err) => {
+                self.status_message = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn run_palette_command(
+        &mut self,
+        cmd: PaletteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_text = self
+            .current_tab()
+            .map(|t| t.editor.read(cx).value().to_string())
+            .unwrap_or_default();
+
+        match cmd {
+            PaletteCommand::FormatJson => {
+                self.apply_text_transform(
+                    "JSON отформатирован",
+                    text_tools::format_json(&current_text),
+                    window,
+                    cx,
+                );
+            }
+            PaletteCommand::MinifyJson => {
+                self.apply_text_transform(
+                    "JSON сжат",
+                    text_tools::minify_json(&current_text),
+                    window,
+                    cx,
+                );
+            }
+            PaletteCommand::FormatXml => {
+                self.apply_text_transform(
+                    "XML отформатирован",
+                    Ok(text_tools::format_xml(&current_text)),
+                    window,
+                    cx,
+                );
+            }
+            PaletteCommand::SortLinesAsc => {
+                self.apply_text_transform(
+                    "Строки отсортированы (А → Я)",
+                    Ok(text_tools::sort_lines(&current_text, true)),
+                    window,
+                    cx,
+                );
+            }
+            PaletteCommand::SortLinesDesc => {
+                self.apply_text_transform(
+                    "Строки отсортированы (Я → А)",
+                    Ok(text_tools::sort_lines(&current_text, false)),
+                    window,
+                    cx,
+                );
+            }
+            PaletteCommand::DedupLines => {
+                self.apply_text_transform(
+                    "Дубликаты строк удалены",
+                    Ok(text_tools::dedup_lines(&current_text)),
+                    window,
+                    cx,
+                );
+            }
+            PaletteCommand::RemoveEmptyLines => {
+                self.apply_text_transform(
+                    "Пустые строки удалены",
+                    Ok(text_tools::remove_empty_lines(&current_text)),
+                    window,
+                    cx,
+                );
+            }
+            PaletteCommand::TrimTrailingSpaces => {
+                self.apply_text_transform(
+                    "Пробелы в конце строк убраны",
+                    Ok(text_tools::trim_trailing_whitespace(&current_text)),
+                    window,
+                    cx,
+                );
+            }
+            PaletteCommand::ToUppercase => {
+                self.apply_text_transform(
+                    "Текст переведён в верхний регистр",
+                    Ok(current_text.to_uppercase()),
+                    window,
+                    cx,
+                );
+            }
+            PaletteCommand::ToLowercase => {
+                self.apply_text_transform(
+                    "Текст переведён в нижний регистр",
+                    Ok(current_text.to_lowercase()),
+                    window,
+                    cx,
+                );
+            }
+            PaletteCommand::Base64Encode => {
+                self.apply_text_transform(
+                    "Закодировано в Base64",
+                    Ok(text_tools::base64_encode(&current_text)),
+                    window,
+                    cx,
+                );
+            }
+            PaletteCommand::Base64Decode => {
+                self.apply_text_transform(
+                    "Декодировано из Base64",
+                    text_tools::base64_decode(&current_text),
+                    window,
+                    cx,
+                );
+            }
+            PaletteCommand::UrlEncode => {
+                self.apply_text_transform(
+                    "URL закодирован",
+                    Ok(text_tools::url_encode(&current_text)),
+                    window,
+                    cx,
+                );
+            }
+            PaletteCommand::UrlDecode => {
+                self.apply_text_transform(
+                    "URL декодирован",
+                    Ok(text_tools::url_decode(&current_text)),
+                    window,
+                    cx,
+                );
+            }
+            PaletteCommand::ToggleLineFilter => self.toggle_line_filter(window, cx),
+            PaletteCommand::ToggleLiveTail => self.toggle_live_tail(window, cx),
+            PaletteCommand::ToggleMarkdownPreview => self.toggle_markdown_preview(cx),
+            PaletteCommand::ToggleDiffView => self.toggle_diff_view(window, cx),
+            PaletteCommand::ToggleAlwaysOnTop => self.toggle_always_on_top(window, cx),
+            PaletteCommand::ToggleBookmark => self.toggle_bookmark(cx),
+            PaletteCommand::NextBookmark => self.jump_bookmark(true, window, cx),
+            PaletteCommand::PrevBookmark => self.jump_bookmark(false, window, cx),
+            PaletteCommand::ToggleSplit => self.toggle_split(window, cx),
+            PaletteCommand::ToggleSidebar => self.toggle_sidebar(cx),
+            PaletteCommand::ToggleWordWrap => self.toggle_word_wrap(window, cx),
+            PaletteCommand::ToggleTheme => self.toggle_theme(window, cx),
+            PaletteCommand::ToggleGlobalSearch => self.toggle_global_search(window, cx),
+            PaletteCommand::SetDefaultApp => self.trigger_default_app_registration(cx),
+        }
+    }
+
+    // --- Diff, Filter, Palette, Markdown Preview, Always on Top ---
+
+    fn open_command_palette(&mut self, prefix: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.status_popup = StatusPopup::None;
+        self.palette_open = true;
+        self.palette
+            .update(cx, |p, cx| p.open_with_prefix(prefix, window, cx));
+        cx.notify();
+    }
+
+    fn toggle_line_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.line_filter_open = !self.line_filter_open;
+        self.status_popup = StatusPopup::None;
+        if self.line_filter_open {
+            self.global_search_open = false;
+            self.line_filter
+                .update(cx, |f, cx| f.focus_input(window, cx));
+            self.feed_line_filter(cx);
+        } else {
+            self.focus_current_editor(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn feed_line_filter(&self, cx: &mut Context<Self>) {
+        let content = self
+            .current_tab()
+            .map(|t| t.editor.read(cx).value().to_string())
+            .unwrap_or_default();
+        self.line_filter
+            .update(cx, |f, cx| f.run_filter(content, cx));
+    }
+
+    fn toggle_markdown_preview(&mut self, cx: &mut Context<Self>) {
+        self.markdown_preview = !self.markdown_preview;
+        if self.markdown_preview {
+            self.diff_view = None;
+        }
+        cx.notify();
+    }
+
+    fn toggle_diff_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.diff_view.is_some() {
+            self.diff_view = None;
+            self._diff_sub = None;
+            self.focus_current_editor(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.tabs.len() < 2 {
+            self.status_message = Some("Откройте хотя бы два файла для сравнения".to_string());
+            cx.notify();
+            return;
+        }
+
+        let left_idx = self.active_tab.min(self.tabs.len() - 1);
+        let right_idx = self
+            .secondary_tab
+            .filter(|&i| i < self.tabs.len() && i != left_idx)
+            .unwrap_or_else(|| (left_idx + 1) % self.tabs.len());
+
+        let left_title = self.tabs[left_idx].title.clone();
+        let left_text = self.tabs[left_idx].editor.read(cx).value().to_string();
+        let right_title = self.tabs[right_idx].title.clone();
+        let right_text = self.tabs[right_idx].editor.read(cx).value().to_string();
+
+        let view = cx.new(|_| DiffView::new(left_title, &left_text, right_title, &right_text));
+        let sub = cx.subscribe_in(&view, window, |this, _, event, window, cx| {
+            if matches!(event, DiffViewEvent::Close) {
+                this.diff_view = None;
+                this._diff_sub = None;
+                this.focus_current_editor(window, cx);
+                cx.notify();
+            }
+        });
+        self.diff_view = Some(view);
+        self._diff_sub = Some(sub);
+        self.markdown_preview = false;
+        cx.notify();
+    }
+
+    fn toggle_always_on_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.always_on_top = !self.always_on_top;
+        set_window_always_on_top(window, self.always_on_top);
+        self.status_message = Some(if self.always_on_top {
+            "Окно закреплено поверх всех окон".to_string()
+        } else {
+            "Закрепление поверх окон снято".to_string()
+        });
+        cx.notify();
+    }
+
+    fn trigger_default_app_registration(&mut self, cx: &mut Context<Self>) {
+        match register_and_open_default_apps() {
+            Ok(()) => {
+                self.status_message = Some(
+                    "Vellum зарегистрирован · выберите расширения в Параметрах Windows"
+                        .to_string(),
+                );
+            }
+            Err(err) => {
+                self.status_message = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    // --- Existing controls ---
+
     fn set_current_language(&mut self, lang_id: &'static str, cx: &mut Context<Self>) {
         let idx = self.current_tab_index();
         if let Some(tab) = self.tabs.get_mut(idx) {
             tab.language = lang_id.to_string();
-            tab.is_large = false; // Allow user to explicitly enable highlighting
+            tab.is_large = false;
             tab.editor.update(cx, |ed, cx| {
                 ed.set_highlighter(lang_id, cx);
             });
@@ -667,10 +1254,7 @@ impl VellumApp {
         tab.encoding = encoding;
         tab.dirty = true;
         tab.draft_dirty = true;
-        self.status_message = Some(format!(
-            "Кодировка для сохранения: {}",
-            encoding.label()
-        ));
+        self.status_message = Some(format!("Кодировка для сохранения: {}", encoding.label()));
         self.schedule_autosave(cx);
         cx.notify();
     }
@@ -775,11 +1359,15 @@ impl VellumApp {
 
         let path_for_io = path.clone();
         let task = cx.background_executor().spawn(async move {
-            write_file_blocking(&path_for_io, &content, encoding, line_ending)
+            let res = write_file_blocking(&path_for_io, &content, encoding, line_ending);
+            let meta = std::fs::metadata(&path_for_io).ok();
+            let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let mtime = meta.and_then(|m| m.modified().ok());
+            (res, len, mtime)
         });
 
         cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
+            let (result, len, mtime) = task.await;
             let _ = this.update_in(cx, |this, _, cx| {
                 match result {
                     Ok(()) => {
@@ -793,6 +1381,8 @@ impl VellumApp {
                             tab.path = Some(path.clone());
                             tab.dirty = false;
                             tab.draft_dirty = false;
+                            tab.last_disk_len = len;
+                            tab.last_disk_mtime = mtime;
                             if tab.language == "text" && lang_id != "text" && !tab.is_large {
                                 tab.language = lang_id.to_string();
                                 tab.editor.update(cx, |ed, cx| {
@@ -846,6 +1436,7 @@ impl VellumApp {
     fn toggle_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.split_enabled = !self.split_enabled;
         if self.split_enabled {
+            self.diff_view = None;
             let sec = self
                 .secondary_tab
                 .filter(|&i| i < self.tabs.len())
@@ -875,6 +1466,7 @@ impl VellumApp {
         self.global_search_open = !self.global_search_open;
         self.status_popup = StatusPopup::None;
         if self.global_search_open {
+            self.line_filter_open = false;
             self.global_search
                 .update(cx, |panel, cx| panel.focus_input(window, cx));
             self.feed_global_search(cx);
@@ -941,7 +1533,6 @@ impl VellumApp {
 
     fn spawn_update_check(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            // Delay slightly so startup stays instant.
             cx.background_executor()
                 .timer(Duration::from_secs(3))
                 .await;
@@ -1021,7 +1612,6 @@ impl VellumApp {
         self.autosave_task = Some(task);
     }
 
-    /// Perf: only clones editor text for tabs whose draft actually changed since the last autosave.
     fn collect_session_snapshot(
         &mut self,
         force_all_dirty: bool,
@@ -1086,6 +1676,7 @@ impl VellumApp {
             .map(|t| t.soft_wrap)
             .unwrap_or(self.soft_wrap);
         let global_search_open = self.global_search_open;
+        let always_on_top = self.always_on_top;
 
         h_flex()
             .id("vellum-top-bar")
@@ -1269,6 +1860,16 @@ impl VellumApp {
                             ),
                     )
                     .child(
+                        Button::new("btn-palette")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Terminal))
+                            .tooltip("Командная палитра и утилиты (Ctrl+K)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_command_palette("", window, cx);
+                            })),
+                    )
+                    .child(
                         div()
                             .rounded_sm()
                             .when(split_enabled, |el| el.bg(active_btn_bg))
@@ -1299,24 +1900,28 @@ impl VellumApp {
                             ),
                     )
                     .child(
+                        div()
+                            .rounded_sm()
+                            .when(always_on_top, |el| el.bg(active_btn_bg))
+                            .child(
+                                Button::new("btn-pin-top")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::Pin))
+                                    .tooltip("Поверх всех окон (Ctrl+Shift+T)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_always_on_top(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
                         Button::new("btn-default-app")
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::AppWindow))
                             .tooltip("Сделать Vellum блокнотом по умолчанию в Windows")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                match register_and_open_default_apps() {
-                                    Ok(()) => {
-                                        this.status_message = Some(
-                                            "Vellum зарегистрирован · выберите расширения в Параметрах Windows"
-                                                .to_string(),
-                                        );
-                                    }
-                                    Err(err) => {
-                                        this.status_message = Some(err);
-                                    }
-                                }
-                                cx.notify();
+                                this.trigger_default_app_registration(cx);
                             })),
                     )
                     .child(
@@ -1400,6 +2005,7 @@ impl VellumApp {
         let border = theme.border;
         let muted = theme.muted_foreground;
         let fg = theme.foreground;
+        let accent = theme.primary;
         let is_focused_pane = self.active_pane == pane;
         let font_size = self.font_size;
 
@@ -1424,6 +2030,10 @@ impl VellumApp {
                     this.status_popup = StatusPopup::None;
                     changed = true;
                 }
+                if this.palette_open {
+                    this.palette_open = false;
+                    changed = true;
+                }
                 if changed {
                     cx.notify();
                 }
@@ -1442,20 +2052,39 @@ impl VellumApp {
                         .child(header_title)
                         .when(pane == ActivePane::Secondary && self.tabs.len() > 1, |h| {
                             h.child(
-                                div()
-                                    .id("split-next-file")
-                                    .text_color(muted)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.text_color(fg))
-                                    .child("След. файл →")
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.active_pane = ActivePane::Secondary;
-                                        this.cycle_tab(true, window, cx);
-                                    })),
+                                h_flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .id("split-diff-btn")
+                                            .text_color(accent)
+                                            .cursor_pointer()
+                                            .child("Сравнить (Diff)")
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_diff_view(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("split-next-file")
+                                            .text_color(muted)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.text_color(fg))
+                                            .child("След. файл →")
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.active_pane = ActivePane::Secondary;
+                                                this.cycle_tab(true, window, cx);
+                                            })),
+                                    ),
                             )
                         }),
                 )
@@ -1468,6 +2097,59 @@ impl VellumApp {
                         .bordered(false)
                         .text_size(px(font_size)),
                 ),
+            )
+    }
+
+    fn render_markdown_preview_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let bg = theme.background;
+        let header_bg = theme.title_bar;
+        let muted = theme.muted_foreground;
+        let content = self
+            .current_tab()
+            .map(|t| t.editor.read(cx).value())
+            .unwrap_or_default();
+
+        v_flex()
+            .size_full()
+            .bg(bg)
+            .border_l_1()
+            .border_color(border)
+            .child(
+                h_flex()
+                    .h(px(24.))
+                    .px_3()
+                    .items_center()
+                    .justify_between()
+                    .bg(header_bg)
+                    .border_b_1()
+                    .border_color(border)
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Предпросмотр Markdown")
+                    .child(
+                        Button::new("md-preview-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::X))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.markdown_preview = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("md-preview-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_5()
+                    .child(
+                        TextView::markdown("vellum-md-preview", content)
+                            .selectable(true),
+                    ),
             )
     }
 
@@ -1642,7 +2324,18 @@ impl VellumApp {
         let accent = theme.primary;
 
         let tab = self.current_tab();
-        let (line, col, lang_label, encoding_label, eol_label, path_label) = match tab {
+        let (
+            line,
+            col,
+            lang_label,
+            encoding_label,
+            eol_label,
+            path_label,
+            has_disk_file,
+            live_tail,
+            is_md,
+            bookmark_count,
+        ) = match tab {
             Some(t) => {
                 let (l, c) = t.last_cursor;
                 let path_str = t
@@ -1657,15 +2350,32 @@ impl VellumApp {
                     t.encoding.label(),
                     t.line_ending.label(),
                     path_str,
+                    t.path.is_some(),
+                    t.live_tail,
+                    t.is_markdown(),
+                    t.bookmarks.len(),
                 )
             }
-            None => (1, 1, "Plain Text", "UTF-8", "CRLF", String::new()),
+            None => (
+                1,
+                1,
+                "Plain Text",
+                "UTF-8",
+                "CRLF",
+                String::new(),
+                false,
+                false,
+                false,
+                0,
+            ),
         };
 
         let left_text = self.status_message.clone().unwrap_or(path_label);
         let zoom_pct = ((self.font_size / 14.0) * 100.0).round() as i32;
         let lang_open = self.status_popup == StatusPopup::Language;
         let enc_open = self.status_popup == StatusPopup::Encoding;
+        let md_open = self.markdown_preview;
+
         let update_badge = match &self.update_status {
             UpdateStatus::Idle => None,
             UpdateStatus::Available(info) => {
@@ -1740,7 +2450,58 @@ impl VellumApp {
                     .flex_shrink_0()
                     .items_center()
                     .gap_3()
-                    .child(format!("Стр {}, Стлб {}", line, col))
+                    .when(bookmark_count > 0, |row| {
+                        row.child(
+                            div()
+                                .id("status-bookmarks")
+                                .cursor_pointer()
+                                .text_color(accent)
+                                .child(format!("★ {}", bookmark_count))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.jump_bookmark(true, window, cx);
+                                })),
+                        )
+                    })
+                    .when(has_disk_file, |row| {
+                        row.child(
+                            div()
+                                .id("status-live-tail")
+                                .cursor_pointer()
+                                .text_color(if live_tail { accent } else { muted })
+                                .hover(move |s| s.text_color(fg))
+                                .child(if live_tail {
+                                    "● Автообн.: вкл"
+                                } else {
+                                    "Автообн.: выкл"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_live_tail(window, cx);
+                                })),
+                        )
+                    })
+                    .when(is_md, |row| {
+                        row.child(
+                            div()
+                                .id("status-md-preview")
+                                .cursor_pointer()
+                                .text_color(if md_open { accent } else { muted })
+                                .hover(move |s| s.text_color(fg))
+                                .child("Превью MD")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_markdown_preview(cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("status-cursor")
+                            .cursor_pointer()
+                            .hover(move |s| s.text_color(fg))
+                            .child(format!("Стр {}, Стлб {}", line, col))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_command_palette(":", window, cx);
+                            })),
+                    )
                     .child(
                         div()
                             .id("status-lang")
@@ -1801,7 +2562,19 @@ impl Render for VellumApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().background;
 
-        let editor_area = if self.split_enabled {
+        let editor_area = if let Some(diff) = &self.diff_view {
+            diff.clone().into_any_element()
+        } else if self.markdown_preview {
+            h_resizable("vellum-md-split")
+                .child(resizable_panel().child(self.render_editor_pane(
+                    ActivePane::Primary,
+                    self.active_tab,
+                    false,
+                    cx,
+                )))
+                .child(resizable_panel().child(self.render_markdown_preview_pane(cx)))
+                .into_any_element()
+        } else if self.split_enabled {
             let sec_idx = self
                 .secondary_tab
                 .unwrap_or(self.active_tab)
@@ -1899,10 +2672,56 @@ impl Render for VellumApp {
             .on_action(cx.listener(|this, _: &ToggleGlobalSearch, window, cx| {
                 this.toggle_global_search(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
+                if this.palette_open {
+                    this.palette_open = false;
+                    this.focus_current_editor(window, cx);
+                    cx.notify();
+                } else {
+                    this.open_command_palette("", window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenGoToLine, window, cx| {
+                this.open_command_palette(":", window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLineFilter, window, cx| {
+                this.toggle_line_filter(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleMarkdownPreview, _, cx| {
+                this.toggle_markdown_preview(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDiffView, window, cx| {
+                this.toggle_diff_view(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleAlwaysOnTop, window, cx| {
+                this.toggle_always_on_top(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleBookmark, _, cx| {
+                this.toggle_bookmark(cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextBookmark, window, cx| {
+                this.jump_bookmark(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PrevBookmark, window, cx| {
+                this.jump_bookmark(false, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &DismissPopups, window, cx| {
                 let mut handled = false;
-                if this.status_popup != StatusPopup::None {
+                if this.palette_open {
+                    this.palette_open = false;
+                    this.focus_current_editor(window, cx);
+                    handled = true;
+                } else if this.status_popup != StatusPopup::None {
                     this.status_popup = StatusPopup::None;
+                    handled = true;
+                } else if this.diff_view.is_some() {
+                    this.diff_view = None;
+                    this._diff_sub = None;
+                    this.focus_current_editor(window, cx);
+                    handled = true;
+                } else if this.line_filter_open {
+                    this.line_filter_open = false;
+                    this.focus_current_editor(window, cx);
                     handled = true;
                 } else if this.global_search_open {
                     this.global_search_open = false;
@@ -1934,10 +2753,14 @@ impl Render for VellumApp {
                     }))
                     .child(workspace),
             )
+            .when(self.line_filter_open, |el| {
+                el.child(self.line_filter.clone())
+            })
             .when(self.global_search_open, |el| {
                 el.child(self.global_search.clone())
             })
             .child(self.render_status_bar(cx))
+            .when(self.palette_open, |el| el.child(self.palette.clone()))
             .when_some(popup, |el, p| el.child(p))
     }
 }

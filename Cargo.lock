@@ -6687,19 +6687,23 @@ dependencies = [
 
 [[package]]
 name = "vellum"
-version = "0.2.6"
+version = "0.3.0"
 dependencies = [
+ "base64 0.22.1",
  "directories",
  "encoding_rs",
  "gpui-component",
  "gpui-kit-assets",
  "gpui-pre",
  "gpui-pre-platform",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",
+ "similar",
  "ureq",
  "uuid",
+ "windows 0.62.2",
  "winreg",
  "winresource",
 ]
