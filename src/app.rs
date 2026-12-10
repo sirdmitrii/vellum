@@ -56,6 +56,9 @@ actions!(
         ZoomIn,
         ZoomOut,
         ZoomReset,
+        UiZoomIn,
+        UiZoomOut,
+        UiZoomReset,
         TriggerSearch,
         ToggleGlobalSearch,
         ToggleCommandPalette,
@@ -88,6 +91,10 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-+", ZoomIn, None),
         KeyBinding::new("ctrl--", ZoomOut, None),
         KeyBinding::new("ctrl-0", ZoomReset, None),
+        KeyBinding::new("ctrl-alt-=", UiZoomIn, None),
+        KeyBinding::new("ctrl-alt-+", UiZoomIn, None),
+        KeyBinding::new("ctrl-alt--", UiZoomOut, None),
+        KeyBinding::new("ctrl-alt-0", UiZoomReset, None),
         KeyBinding::new("ctrl-shift-f", ToggleGlobalSearch, None),
         KeyBinding::new("ctrl-shift-p", ToggleCommandPalette, None),
         KeyBinding::new("ctrl-k", ToggleCommandPalette, None),
@@ -124,6 +131,7 @@ enum StatusPopup {
     None,
     Language,
     Encoding,
+    Zoom,
 }
 
 #[derive(Debug, Clone)]
@@ -193,6 +201,7 @@ pub struct VellumApp {
     soft_wrap: bool,
     dark_mode: bool,
     font_size: f32,
+    ui_scale: f32,
     status_message: Option<String>,
     update_status: UpdateStatus,
     autosave_task: Option<Task<()>>,
@@ -212,6 +221,9 @@ impl VellumApp {
             ThemeMode::Light
         };
         Theme::change(mode, Some(window), cx);
+
+        let initial_ui_scale = session.ui_scale.clamp(0.75, 1.50);
+        window.set_rem_size(px(16.0 * initial_ui_scale));
 
         let sidebar = cx.new(|cx| {
             FileSidebar::new(
@@ -286,11 +298,6 @@ impl VellumApp {
                     this.jump_current_to_line(*line, window, cx);
                     cx.notify();
                 }
-                CommandPaletteEvent::Close => {
-                    this.palette_open = false;
-                    this.focus_current_editor(window, cx);
-                    cx.notify();
-                }
             });
 
         let mut app = Self {
@@ -316,6 +323,7 @@ impl VellumApp {
             soft_wrap: session.soft_wrap,
             dark_mode: session.dark_mode,
             font_size: session.font_size.clamp(10.0, 32.0),
+            ui_scale: initial_ui_scale,
             status_message: None,
             update_status: UpdateStatus::Idle,
             autosave_task: None,
@@ -1102,6 +1110,12 @@ impl VellumApp {
             PaletteCommand::ToggleTheme => self.toggle_theme(window, cx),
             PaletteCommand::ToggleGlobalSearch => self.toggle_global_search(window, cx),
             PaletteCommand::SetDefaultApp => self.trigger_default_app_registration(cx),
+            PaletteCommand::UiZoomIn => self.adjust_ui_scale(Some(0.1), window, cx),
+            PaletteCommand::UiZoomOut => self.adjust_ui_scale(Some(-0.1), window, cx),
+            PaletteCommand::UiZoomReset => self.adjust_ui_scale(None, window, cx),
+            PaletteCommand::TextZoomIn => self.adjust_zoom(Some(1.0), cx),
+            PaletteCommand::TextZoomOut => self.adjust_zoom(Some(-1.0), cx),
+            PaletteCommand::TextZoomReset => self.adjust_zoom(None, cx),
         }
     }
 
@@ -1510,6 +1524,17 @@ impl VellumApp {
         cx.notify();
     }
 
+    fn adjust_ui_scale(&mut self, delta: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
+        self.ui_scale = match delta {
+            Some(d) => ((self.ui_scale + d) * 20.0).round() / 20.0,
+            None => 1.0,
+        }
+        .clamp(0.75, 1.50);
+        window.set_rem_size(px(16.0 * self.ui_scale));
+        self.schedule_autosave(cx);
+        cx.notify();
+    }
+
     fn trigger_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.status_popup = StatusPopup::None;
         self.focus_current_editor(window, cx);
@@ -1649,6 +1674,7 @@ impl VellumApp {
             soft_wrap: self.soft_wrap,
             dark_mode: self.dark_mode,
             font_size: self.font_size,
+            ui_scale: self.ui_scale,
         };
 
         (session, drafts)
@@ -1677,10 +1703,11 @@ impl VellumApp {
             .unwrap_or(self.soft_wrap);
         let global_search_open = self.global_search_open;
         let always_on_top = self.always_on_top;
+        let s = self.ui_scale;
 
         h_flex()
             .id("vellum-top-bar")
-            .h(px(36.))
+            .h(px(36. * s))
             .w_full()
             .flex_shrink_0()
             .bg(bar_bg)
@@ -1725,8 +1752,8 @@ impl VellumApp {
 
                                 h_flex()
                                     .id(("tab-item", idx))
-                                    .h(px(30.))
-                                    .max_w(px(190.))
+                                    .h(px(30. * s))
+                                    .max_w(px(190. * s))
                                     .flex_shrink_0()
                                     .px_2p5()
                                     .gap_1p5()
@@ -2312,6 +2339,203 @@ impl VellumApp {
                         .into_any_element(),
                 )
             }
+            StatusPopup::Zoom => {
+                let text_pct = ((self.font_size / 14.0) * 100.0).round() as i32;
+                let ui_pct = (self.ui_scale * 100.0).round() as i32;
+                let font_px = self.font_size.round() as i32;
+                let btn_bg = theme.secondary;
+
+                Some(
+                    v_flex()
+                        .id("popup-zoom")
+                        .occlude()
+                        .absolute()
+                        .bottom(px(28. * self.ui_scale))
+                        .right(px(12.))
+                        .w(px(250.))
+                        .bg(bg)
+                        .border_1()
+                        .border_color(border)
+                        .rounded_md()
+                        .shadow_md()
+                        .p_3()
+                        .gap_2p5()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(muted)
+                                .child("Масштаб"),
+                        )
+                        // Text zoom row
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .child(div().text_color(fg).child("Текст"))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .id("zoom-text-minus")
+                                                .w(px(24.))
+                                                .h(px(22.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded_sm()
+                                                .bg(btn_bg)
+                                                .text_color(fg)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(hover_bg))
+                                                .child("−")
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.adjust_zoom(Some(-1.0), cx);
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("zoom-text-reset")
+                                                .min_w(px(74.))
+                                                .text_center()
+                                                .text_color(accent)
+                                                .cursor_pointer()
+                                                .child(format!("{text_pct}% ({font_px}px)"))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.adjust_zoom(None, cx);
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("zoom-text-plus")
+                                                .w(px(24.))
+                                                .h(px(22.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded_sm()
+                                                .bg(btn_bg)
+                                                .text_color(fg)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(hover_bg))
+                                                .child("+")
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.adjust_zoom(Some(1.0), cx);
+                                                    }),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        // UI scale row
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .child(div().text_color(fg).child("Интерфейс"))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .id("zoom-ui-minus")
+                                                .w(px(24.))
+                                                .h(px(22.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded_sm()
+                                                .bg(btn_bg)
+                                                .text_color(fg)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(hover_bg))
+                                                .child("−")
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.adjust_ui_scale(
+                                                            Some(-0.1),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("zoom-ui-reset")
+                                                .min_w(px(74.))
+                                                .text_center()
+                                                .text_color(accent)
+                                                .cursor_pointer()
+                                                .child(format!("{ui_pct}%"))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.adjust_ui_scale(None, window, cx);
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("zoom-ui-plus")
+                                                .w(px(24.))
+                                                .h(px(22.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded_sm()
+                                                .bg(btn_bg)
+                                                .text_color(fg)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(hover_bg))
+                                                .child("+")
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.adjust_ui_scale(
+                                                            Some(0.1),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .pt_1()
+                                .border_t_1()
+                                .border_color(border)
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Текст: Ctrl ±/0 · UI: Ctrl+Alt ±/0"),
+                        )
+                        .into_any_element(),
+                )
+            }
         }
     }
 
@@ -2372,8 +2596,15 @@ impl VellumApp {
 
         let left_text = self.status_message.clone().unwrap_or(path_label);
         let zoom_pct = ((self.font_size / 14.0) * 100.0).round() as i32;
+        let ui_pct = (self.ui_scale * 100.0).round() as i32;
+        let zoom_label = if ui_pct == 100 {
+            format!("{zoom_pct}%")
+        } else {
+            format!("{zoom_pct}% · UI {ui_pct}%")
+        };
         let lang_open = self.status_popup == StatusPopup::Language;
         let enc_open = self.status_popup == StatusPopup::Encoding;
+        let zoom_open = self.status_popup == StatusPopup::Zoom;
         let md_open = self.markdown_preview;
 
         let update_badge = match &self.update_status {
@@ -2425,7 +2656,7 @@ impl VellumApp {
         };
 
         h_flex()
-            .h(px(24.))
+            .h(px(24. * self.ui_scale))
             .w_full()
             .px_3()
             .items_center()
@@ -2548,10 +2779,16 @@ impl VellumApp {
                         div()
                             .id("status-zoom")
                             .cursor_pointer()
+                            .text_color(if zoom_open { accent } else { muted })
                             .hover(move |s| s.text_color(fg))
-                            .child(format!("{}%", zoom_pct))
+                            .child(SharedString::from(zoom_label))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.adjust_zoom(None, cx);
+                                this.status_popup = if this.status_popup == StatusPopup::Zoom {
+                                    StatusPopup::None
+                                } else {
+                                    StatusPopup::Zoom
+                                };
+                                cx.notify();
                             })),
                     ),
             )
@@ -2665,6 +2902,15 @@ impl Render for VellumApp {
             }))
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
                 this.adjust_zoom(None, cx);
+            }))
+            .on_action(cx.listener(|this, _: &UiZoomIn, window, cx| {
+                this.adjust_ui_scale(Some(0.1), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &UiZoomOut, window, cx| {
+                this.adjust_ui_scale(Some(-0.1), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &UiZoomReset, window, cx| {
+                this.adjust_ui_scale(None, window, cx);
             }))
             .on_action(cx.listener(|this, _: &TriggerSearch, window, cx| {
                 this.trigger_search(window, cx);

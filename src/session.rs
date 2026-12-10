@@ -30,6 +30,12 @@ pub struct SessionState {
     pub soft_wrap: bool,
     pub dark_mode: bool,
     pub font_size: f32,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+}
+
+fn default_ui_scale() -> f32 {
+    1.0
 }
 
 impl Default for SessionState {
@@ -45,6 +51,7 @@ impl Default for SessionState {
             soft_wrap: true,
             dark_mode: true,
             font_size: 14.0,
+            ui_scale: 1.0,
         }
     }
 }
