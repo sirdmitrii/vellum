@@ -25,6 +25,8 @@ pub struct SessionState {
     pub secondary_tab_index: Option<usize>,
     pub sidebar_open: bool,
     pub workspace_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub pinned_files: Vec<PathBuf>,
     pub soft_wrap: bool,
     pub dark_mode: bool,
     pub font_size: f32,
@@ -39,6 +41,7 @@ impl Default for SessionState {
             secondary_tab_index: None,
             sidebar_open: false,
             workspace_dir: None,
+            pinned_files: Vec::new(),
             soft_wrap: true,
             dark_mode: true,
             font_size: 14.0,

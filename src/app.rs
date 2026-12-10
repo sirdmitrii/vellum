@@ -2,10 +2,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyBinding, MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Task, Window, WindowControlArea, actions, div,
-    prelude::FluentBuilder as _, px,
+    App, AppContext as _, Context, Entity, ExternalPaths, FocusHandle, InteractiveElement,
+    IntoElement, KeyBinding, MouseButton, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, WindowControlArea, actions,
+    div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Editor, EditorState, InputEvent, Position, Search};
@@ -156,7 +156,13 @@ impl VellumApp {
         };
         Theme::change(mode, Some(window), cx);
 
-        let sidebar = cx.new(|cx| FileSidebar::new(session.workspace_dir.clone(), cx));
+        let sidebar = cx.new(|cx| {
+            FileSidebar::new(
+                session.workspace_dir.clone(),
+                session.pinned_files.clone(),
+                cx,
+            )
+        });
         let _sidebar_sub = cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| {
             match event {
                 SidebarEvent::OpenFile(path) => {
@@ -164,6 +170,9 @@ impl VellumApp {
                 }
                 SidebarEvent::RequestOpenFolder => {
                     this.prompt_open_folder(window, cx);
+                }
+                SidebarEvent::Changed => {
+                    this.schedule_autosave(cx);
                 }
             }
         });
@@ -1029,6 +1038,7 @@ impl VellumApp {
             secondary_tab_index: self.secondary_tab,
             sidebar_open: self.sidebar_open,
             workspace_dir: self.sidebar.read(cx).root().cloned(),
+            pinned_files: self.sidebar.read(cx).pinned_files().to_vec(),
             soft_wrap: self.soft_wrap,
             dark_mode: self.dark_mode,
             font_size: self.font_size,
@@ -1863,7 +1873,26 @@ impl Render for VellumApp {
                 }
             }))
             .child(self.render_top_bar(window, cx))
-            .child(div().flex_1().min_h_0().w_full().child(workspace))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                        for path in paths.paths() {
+                            if path.is_dir() {
+                                this.sidebar_open = true;
+                                this.sidebar
+                                    .update(cx, |sb, cx| sb.set_root(path.clone(), cx));
+                            } else if path.is_file() {
+                                this.open_path(path.clone(), window, cx);
+                            }
+                        }
+                        this.schedule_autosave(cx);
+                        cx.notify();
+                    }))
+                    .child(workspace),
+            )
             .when(self.global_search_open, |el| {
                 el.child(self.global_search.clone())
             })
