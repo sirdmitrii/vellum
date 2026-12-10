@@ -1443,6 +1443,7 @@ impl VellumApp {
                 Some(
                     v_flex()
                         .id("popup-language")
+                        .occlude()
                         .absolute()
                         .bottom(px(28.))
                         .right(px(140.))
@@ -1455,6 +1456,9 @@ impl VellumApp {
                         .rounded_md()
                         .shadow_md()
                         .py_1()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .child(
                             div()
                                 .px_2p5()
@@ -1477,9 +1481,13 @@ impl VellumApp {
                                 .hover(move |s| s.bg(hover_bg))
                                 .child(label)
                                 .when(selected, |el| el.child("✓"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_current_language(id, cx);
-                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.set_current_language(id, cx);
+                                    }),
+                                )
                         }))
                         .into_any_element(),
                 )
@@ -1494,6 +1502,7 @@ impl VellumApp {
                 Some(
                     v_flex()
                         .id("popup-encoding")
+                        .occlude()
                         .absolute()
                         .bottom(px(28.))
                         .right(px(64.))
@@ -1504,6 +1513,9 @@ impl VellumApp {
                         .rounded_md()
                         .shadow_md()
                         .py_1()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .child(
                             div()
                                 .px_2p5()
@@ -1526,9 +1538,13 @@ impl VellumApp {
                                 .hover(move |s| s.bg(hover_bg))
                                 .child(enc.label())
                                 .when(selected, |el| el.child("✓"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.set_current_encoding(enc, false, window, cx);
-                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.set_current_encoding(enc, false, window, cx);
+                                    }),
+                                )
                         }))
                         .when(has_file, |el| {
                             el.child(div().my_1().h(px(1.)).bg(border))
@@ -1551,9 +1567,13 @@ impl VellumApp {
                                         .text_color(fg)
                                         .hover(move |s| s.bg(hover_bg))
                                         .child(enc.label())
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.set_current_encoding(enc, true, window, cx);
-                                        }))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.set_current_encoding(enc, true, window, cx);
+                                            }),
+                                        )
                                 }))
                         })
                         .into_any_element(),
