@@ -18,8 +18,8 @@ use uuid::Uuid;
 
 use crate::global_search::{GlobalSearchEvent, GlobalSearchPanel, SearchableTab};
 use crate::io::{
-    FileEncoding, LineEnding, LoadedFile, read_file_blocking, read_file_with_encoding_blocking,
-    write_file_blocking,
+    FileEncoding, LARGE_FILE_HIGHLIGHT_LIMIT, LineEnding, LoadedFile, read_file_blocking,
+    read_file_with_encoding_blocking, write_file_blocking,
 };
 use crate::session::{
     SavedTab, SessionState, load_draft, load_session, remove_draft, save_session_blocking,
@@ -571,6 +571,7 @@ impl VellumApp {
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(loaded) => {
+                        let skip_highlight = loaded.byte_len > LARGE_FILE_HIGHLIGHT_LIMIT;
                         if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
                             tab.encoding = loaded.encoding;
                             tab.line_ending = loaded.line_ending;
@@ -579,13 +580,19 @@ impl VellumApp {
                                 let (lang_id, _) = detect_language(&loaded.path);
                                 tab.language = lang_id.to_string();
                             }
-                            let effective_lang = if loaded.is_large {
+                            let effective_lang = if skip_highlight {
                                 "text"
                             } else {
                                 tab.language.as_str()
                             };
 
                             tab.editor.update(cx, |ed, cx| {
+                                // Fast large-file mode: disable soft wrap & folding BEFORE set_value
+                                // so DisplayMap does not measure every line on the UI thread.
+                                if loaded.is_large {
+                                    ed.set_soft_wrap(false, window, cx);
+                                    ed.set_folding(false, window, cx);
+                                }
                                 ed.set_highlighter(effective_lang, cx);
                                 ed.set_value(loaded.content, window, cx);
                             });
@@ -597,7 +604,7 @@ impl VellumApp {
                             Some(format!("Переоткрыто в {}", loaded.encoding.label()))
                         } else if loaded.is_large {
                             Some(format!(
-                                "Большой файл ({:.1} МБ) · подсветка отключена",
+                                "Большой файл ({:.1} МБ) · быстрый режим (перенос выкл.)",
                                 loaded.byte_len as f64 / (1024.0 * 1024.0)
                             ))
                         } else {

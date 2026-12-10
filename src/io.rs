@@ -68,6 +68,8 @@ pub struct LoadedFile {
     pub is_large: bool,
 }
 
+/// Threshold above which fast large-file mode disables soft wrap and folding for instant open.
+pub const LARGE_FILE_FAST_MODE_LIMIT: u64 = 512 * 1024; // 512 KiB
 /// Threshold above which syntax highlighting is skipped to keep rendering instant.
 pub const LARGE_FILE_HIGHLIGHT_LIMIT: u64 = 2 * 1024 * 1024; // 2 MiB
 
@@ -90,11 +92,11 @@ fn read_file_inner(
 ) -> Result<LoadedFile, String> {
     let bytes = fs::read(path).map_err(|e| format!("Ошибка чтения {}: {}", path.display(), e))?;
     let byte_len = bytes.len() as u64;
-    let is_large = byte_len > LARGE_FILE_HIGHLIGHT_LIMIT;
+    let is_large = byte_len > LARGE_FILE_FAST_MODE_LIMIT;
 
     let (decoded, encoding) = match forced_encoding {
-        Some(enc) => (decode_with_encoding(&bytes, enc), enc),
-        None => decode_bytes_auto(&bytes),
+        Some(enc) => (decode_with_encoding(bytes, enc), enc),
+        None => decode_bytes_auto(bytes),
     };
     let line_ending = detect_line_ending(&decoded);
     let content = normalize_to_lf(decoded);
@@ -109,22 +111,30 @@ fn read_file_inner(
     })
 }
 
-/// Single-pass LF normalization avoiding double allocations on large files.
+/// Fast slice-based LF normalization (copies whole lines with memcpy instead of per-char iteration).
 fn normalize_to_lf(text: String) -> String {
     if !text.as_bytes().contains(&b'\r') {
         return text;
     }
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push_str(&text[start..i]);
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 1; // Keep the '\n' as start of next slice
+                start = i;
+            } else {
+                out.push('\n');
+                start = i + 1;
             }
-            out.push('\n');
-        } else {
-            out.push(c);
         }
+        i += 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&text[start..]);
     }
     out
 }
@@ -213,7 +223,7 @@ pub fn write_file_blocking(
     Ok(())
 }
 
-fn decode_bytes_auto(bytes: &[u8]) -> (String, FileEncoding) {
+fn decode_bytes_auto(bytes: Vec<u8>) -> (String, FileEncoding) {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         let (text, _, _) = UTF_8.decode(&bytes[3..]);
         return (text.into_owned(), FileEncoding::Utf8Bom);
@@ -227,39 +237,50 @@ fn decode_bytes_auto(bytes: &[u8]) -> (String, FileEncoding) {
         return (text.into_owned(), FileEncoding::Utf16Be);
     }
 
-    match std::str::from_utf8(bytes) {
-        Ok(s) => (s.to_owned(), FileEncoding::Utf8),
-        Err(_) => {
-            let (text, _, _) = WINDOWS_1251.decode(bytes);
+    // Zero-copy conversion for valid UTF-8 files (most logs and source files).
+    match String::from_utf8(bytes) {
+        Ok(s) => (s, FileEncoding::Utf8),
+        Err(err) => {
+            let raw = err.into_bytes();
+            let (text, _, _) = WINDOWS_1251.decode(&raw);
             (text.into_owned(), FileEncoding::Windows1251)
         }
     }
 }
 
-fn decode_with_encoding(bytes: &[u8], encoding: FileEncoding) -> String {
+fn decode_with_encoding(bytes: Vec<u8>, encoding: FileEncoding) -> String {
     match encoding {
         FileEncoding::Utf8 => {
-            let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-            let (text, _, _) = UTF_8.decode(slice);
+            if !bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                match String::from_utf8(bytes) {
+                    Ok(s) => return s,
+                    Err(err) => {
+                        let raw = err.into_bytes();
+                        let (text, _, _) = UTF_8.decode(&raw);
+                        return text.into_owned();
+                    }
+                }
+            }
+            let (text, _, _) = UTF_8.decode(&bytes[3..]);
             text.into_owned()
         }
         FileEncoding::Utf8Bom => {
-            let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+            let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
             let (text, _, _) = UTF_8.decode(slice);
             text.into_owned()
         }
         FileEncoding::Utf16Le => {
-            let slice = bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes);
+            let slice = bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(&bytes);
             let (text, _, _) = UTF_16LE.decode(slice);
             text.into_owned()
         }
         FileEncoding::Utf16Be => {
-            let slice = bytes.strip_prefix(&[0xFE, 0xFF]).unwrap_or(bytes);
+            let slice = bytes.strip_prefix(&[0xFE, 0xFF]).unwrap_or(&bytes);
             let (text, _, _) = UTF_16BE.decode(slice);
             text.into_owned()
         }
         FileEncoding::Windows1251 => {
-            let (text, _, _) = WINDOWS_1251.decode(bytes);
+            let (text, _, _) = WINDOWS_1251.decode(&bytes);
             text.into_owned()
         }
     }
